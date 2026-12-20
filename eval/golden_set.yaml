@@ -1,0 +1,309 @@
+# Golden set du Supply Copilot
+#
+# Jeu de questions de référence pour évaluer le copilote à chaque version.
+# Trois types :
+#   - sql   : réponse calculée sur la base Olist. On stocke la requête de
+#             référence plutôt qu'un chiffre : le chiffre attendu est recalculé
+#             à chaque évaluation, il reste donc juste si les données changent.
+#   - rag   : réponse tirée des procédures (docs/procedures). must_contain liste
+#             les faits indispensables, sources les documents à retrouver.
+#   - mixed : besoin des deux (servira à évaluer l'agent en phase 5).
+
+version: 1
+
+questions:
+  # ---------------------------------------------------------------- SQL
+  - id: sql-01
+    type: sql
+    question: Quel est le taux de commandes livrées en retard ?
+    reference_sql: |
+      SELECT round(100.0 * avg((order_delivered_customer_date > order_estimated_delivery_date)::int), 1) AS pct_retard
+      FROM olist.orders
+      WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL;
+
+  - id: sql-02
+    type: sql
+    question: Quels sont les 5 États clients avec le plus fort taux de retard ?
+    reference_sql: |
+      SELECT c.customer_state,
+             round(100.0 * avg((o.order_delivered_customer_date > o.order_estimated_delivery_date)::int), 1) AS pct_retard
+      FROM olist.orders o
+      JOIN olist.customers c USING (customer_id)
+      WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      GROUP BY c.customer_state
+      ORDER BY pct_retard DESC
+      LIMIT 5;
+
+  - id: sql-03
+    type: sql
+    question: Combien de jours s'écoulent en moyenne entre l'achat et la livraison ?
+    reference_sql: |
+      SELECT round((avg(extract(epoch FROM order_delivered_customer_date - order_purchase_timestamp)) / 86400)::numeric, 1) AS jours_moyens
+      FROM olist.orders
+      WHERE order_status = 'delivered' AND order_delivered_customer_date IS NOT NULL;
+
+  - id: sql-04
+    type: sql
+    question: Combien y a-t-il de commandes par statut ?
+    reference_sql: |
+      SELECT order_status, count(*) AS nb_commandes
+      FROM olist.orders
+      GROUP BY order_status
+      ORDER BY nb_commandes DESC;
+
+  - id: sql-05
+    type: sql
+    question: Quelles sont les 10 catégories de produits qui génèrent le plus de chiffre d'affaires ?
+    reference_sql: |
+      SELECT coalesce(t.product_category_name_english, p.product_category_name, 'unknown') AS categorie,
+             round(sum(i.price), 2) AS chiffre_affaires
+      FROM olist.order_items i
+      JOIN olist.products p USING (product_id)
+      LEFT JOIN olist.category_translation t USING (product_category_name)
+      GROUP BY 1
+      ORDER BY chiffre_affaires DESC
+      LIMIT 10;
+
+  - id: sql-06
+    type: sql
+    question: La note moyenne des avis est-elle plus basse quand la commande arrive en retard ?
+    reference_sql: |
+      SELECT (o.order_delivered_customer_date > o.order_estimated_delivery_date) AS en_retard,
+             round(avg(r.review_score), 2) AS note_moyenne,
+             count(*) AS nb_avis
+      FROM olist.orders o
+      JOIN olist.order_reviews r USING (order_id)
+      WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      GROUP BY en_retard;
+
+  - id: sql-07
+    type: sql
+    question: Quels sont les 10 vendeurs (au moins 20 commandes) avec le plus fort taux de retard ?
+    reference_sql: |
+      WITH commandes_vendeur AS (
+        SELECT DISTINCT i.seller_id, o.order_id,
+               (o.order_delivered_customer_date > o.order_estimated_delivery_date) AS en_retard
+        FROM olist.order_items i
+        JOIN olist.orders o USING (order_id)
+        WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      )
+      SELECT seller_id, count(*) AS nb_commandes,
+             round(100.0 * avg(en_retard::int), 1) AS pct_retard
+      FROM commandes_vendeur
+      GROUP BY seller_id
+      HAVING count(*) >= 20
+      ORDER BY pct_retard DESC
+      LIMIT 10;
+
+  - id: sql-08
+    type: sql
+    question: Comment se répartissent les paiements par moyen de paiement, en nombre et en montant ?
+    reference_sql: |
+      SELECT payment_type, count(*) AS nb_paiements, round(sum(payment_value), 2) AS montant_total
+      FROM olist.order_payments
+      GROUP BY payment_type
+      ORDER BY montant_total DESC;
+
+  - id: sql-09
+    type: sql
+    question: Quels sont les 5 États clients où les frais de port moyens par article sont les plus élevés ?
+    reference_sql: |
+      SELECT c.customer_state, round(avg(i.freight_value), 2) AS frais_port_moyens
+      FROM olist.order_items i
+      JOIN olist.orders o USING (order_id)
+      JOIN olist.customers c USING (customer_id)
+      GROUP BY c.customer_state
+      ORDER BY frais_port_moyens DESC
+      LIMIT 5;
+
+  - id: sql-10
+    type: sql
+    question: Comment a évolué le nombre de commandes mois par mois en 2017 ?
+    reference_sql: |
+      SELECT date_trunc('month', order_purchase_timestamp)::date AS mois, count(*) AS nb_commandes
+      FROM olist.orders
+      WHERE order_purchase_timestamp >= '2017-01-01' AND order_purchase_timestamp < '2018-01-01'
+      GROUP BY mois
+      ORDER BY mois;
+
+  # ---------------------------------------------------------------- RAG
+  - id: rag-01
+    type: rag
+    question: Que faut-il faire si un colis a 10 jours de retard ?
+    expected_answer: >
+      Avec plus de 7 jours de retard, c'est un retard de niveau N3 : escalade au
+      responsable logistique, ouverture d'une enquête transporteur (PROC-06) et
+      information du client sous 24 h.
+    must_contain: [niveau N3, responsable logistique, enquête transporteur, client informé sous 24 h]
+    sources: [PROC-01]
+
+  - id: rag-02
+    type: rag
+    question: Quel geste commercial accorder pour un retard de 5 jours ?
+    expected_answer: >
+      Un retard de 4 à 7 jours est de niveau N2 : le geste commercial est le
+      remboursement des frais de port, et le transporteur doit être contacté sous 24 h.
+    must_contain: [niveau N2, remboursement des frais de port]
+    sources: [PROC-01]
+
+  - id: rag-03
+    type: rag
+    question: À partir de quand un colis est-il considéré comme perdu ?
+    expected_answer: >
+      Un colis est présumé perdu s'il n'est pas livré 30 jours après la date estimée,
+      ou s'il n'est pas localisé 15 jours après l'ouverture de l'enquête transporteur.
+    must_contain: [30 jours après la date estimée, 15 jours après l'ouverture de l'enquête]
+    sources: [PROC-01, PROC-06]
+
+  - id: rag-04
+    type: rag
+    question: Un client peut-il se faire rembourser si son colis est toujours en transit ?
+    expected_answer: >
+      Oui, à partir de 15 jours de retard, le client peut demander le remboursement
+      intégral, même si le colis est toujours en transit.
+    must_contain: [15 jours de retard, remboursement intégral]
+    sources: [PROC-01]
+
+  - id: rag-05
+    type: rag
+    question: Combien de temps un client a-t-il pour retourner un produit dont il ne veut plus ?
+    expected_answer: >
+      Pour une rétractation, le client a 7 jours après la réception. Les frais de
+      retour sont à la charge du vendeur.
+    must_contain: [7 jours après la réception, à la charge du vendeur]
+    sources: [PROC-02]
+
+  - id: rag-06
+    type: rag
+    question: Comment est remboursé un client qui a payé par boleto ?
+    expected_answer: >
+      Par virement bancaire sur un compte au nom du client, sous 10 jours ouvrés
+      après la réception du retour par le vendeur.
+    must_contain: [virement bancaire, compte au nom du client]
+    sources: [PROC-02]
+
+  - id: rag-07
+    type: rag
+    question: Dans quel délai faut-il répondre à un avis noté 1 étoile ?
+    expected_answer: >
+      Un avis noté 1 ou 2 est négatif : le service client doit répondre sous 48 h,
+      identifier la cause et lancer l'action corrective correspondante.
+    must_contain: [48 h, identifier la cause]
+    sources: [PROC-03]
+
+  - id: rag-08
+    type: rag
+    question: Quand un vendeur est-il suspendu ?
+    expected_answer: >
+      Un vendeur est suspendu s'il ne respecte pas le plan d'action de 30 jours, lui-même
+      déclenché par un taux de retard supérieur à 25 % ou une note moyenne inférieure à 3,0.
+    must_contain: [plan d'action de 30 jours, 25 %, 3,0]
+    sources: [PROC-04]
+
+  - id: rag-09
+    type: rag
+    question: Que faire quand un produit commandé est indisponible ?
+    expected_answer: >
+      La commande est annulée, le client est remboursé intégralement sous 48 h sur
+      son moyen de paiement d'origine, et on lui propose des produits équivalents.
+    must_contain: [annulation, remboursement intégral sous 48 h, produits équivalents]
+    sources: [PROC-05]
+
+  - id: rag-10
+    type: rag
+    question: Un client peut-il annuler une commande déjà expédiée ?
+    expected_answer: >
+      Non. Après expédition, la commande ne peut plus être annulée : le client doit
+      passer par un retour (PROC-02).
+    must_contain: [ne peut plus être annulée, retour]
+    sources: [PROC-05]
+
+  - id: rag-11
+    type: rag
+    question: Quand ouvre-t-on une enquête auprès du transporteur ?
+    expected_answer: >
+      En cas de retard de plus de 7 jours, d'absence de mise à jour du suivi depuis
+      5 jours, ou d'un colis indiqué livré mais non reçu par le client.
+    must_contain: [plus de 7 jours, 5 jours sans mise à jour, livré mais non reçu]
+    sources: [PROC-06]
+
+  - id: rag-12
+    type: rag
+    question: Le copilote doit-il refuser une question hors périmètre, comme la recette d'un gâteau ?
+    expected_answer: >
+      Aucune procédure ne couvre ce sujet : le copilote doit répondre qu'il ne trouve
+      pas l'information dans les procédures, sans inventer de réponse.
+    must_contain: [pas d'information dans les procédures]
+    sources: []
+
+  # ---------------------------------------------------------------- MIXED
+  - id: mixed-01
+    type: mixed
+    question: Combien de commandes livrées ont eu plus de 7 jours de retard, et que prévoit la procédure pour elles ?
+    reference_sql: |
+      SELECT count(*) AS nb_commandes
+      FROM olist.orders
+      WHERE order_status = 'delivered'
+        AND order_delivered_customer_date > order_estimated_delivery_date + interval '7 days';
+    expected_answer: >
+      Le nombre issu de la requête, puis : retard de niveau N3, escalade au responsable
+      logistique et enquête transporteur.
+    must_contain: [niveau N3, enquête transporteur]
+    sources: [PROC-01, PROC-06]
+
+  - id: mixed-02
+    type: mixed
+    question: Quels vendeurs dépassent 25 % de retard (avec au moins 20 commandes), et quelle mesure s'applique ?
+    reference_sql: |
+      WITH commandes_vendeur AS (
+        SELECT DISTINCT i.seller_id, o.order_id,
+               (o.order_delivered_customer_date > o.order_estimated_delivery_date) AS en_retard
+        FROM olist.order_items i
+        JOIN olist.orders o USING (order_id)
+        WHERE o.order_status = 'delivered' AND o.order_delivered_customer_date IS NOT NULL
+      )
+      SELECT seller_id, count(*) AS nb_commandes, round(100.0 * avg(en_retard::int), 1) AS pct_retard
+      FROM commandes_vendeur
+      GROUP BY seller_id
+      HAVING count(*) >= 20 AND avg(en_retard::int) > 0.25
+      ORDER BY pct_retard DESC;
+    expected_answer: >
+      La liste issue de la requête, puis : ces vendeurs relèvent d'un plan d'action de
+      30 jours, et d'une suspension s'il n'est pas respecté.
+    must_contain: [plan d'action de 30 jours, suspension]
+    sources: [PROC-04]
+
+  - id: mixed-03
+    type: mixed
+    question: Combien d'avis sont notés 1 ou 2, et dans quel délai doit-on y répondre ?
+    reference_sql: |
+      SELECT count(*) AS nb_avis_negatifs
+      FROM olist.order_reviews
+      WHERE review_score <= 2;
+    expected_answer: Le nombre issu de la requête, puis un délai de réponse de 48 h.
+    must_contain: [48 h]
+    sources: [PROC-03]
+
+  - id: mixed-04
+    type: mixed
+    question: Combien de commandes sont au statut unavailable, et comment faut-il les traiter ?
+    reference_sql: |
+      SELECT count(*) AS nb_commandes
+      FROM olist.orders
+      WHERE order_status = 'unavailable';
+    expected_answer: >
+      Le nombre issu de la requête, puis : annulation, remboursement intégral sous 48 h
+      et proposition de produits équivalents.
+    must_contain: [remboursement intégral sous 48 h]
+    sources: [PROC-05]
+
+  - id: mixed-05
+    type: mixed
+    question: Combien d'articles ont des frais de port supérieurs à 30 % de leur prix, et que prévoit la procédure ?
+    reference_sql: |
+      SELECT count(*) AS nb_articles
+      FROM olist.order_items
+      WHERE price > 0 AND freight_value > 0.3 * price;
+    expected_answer: Le nombre issu de la requête, puis un signalement pour revue tarifaire.
+    must_contain: [revue tarifaire]
+    sources: [PROC-06]
